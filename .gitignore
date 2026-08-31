@@ -1,0 +1,30 @@
+# Python virtual environments
+venv/
+backend/venv/
+
+# Python bytecode
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Environment files
+.env
+
+# Database files
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+
+# Redis dump files
+dump.rdb
+redis.rdb
+
+# IDE/editor folders
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
