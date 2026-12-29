@@ -1,96 +1,110 @@
+"""FastAPI application factory, lifespan hooks, CORS, middleware, and router registration."""
+
+import threading
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, BackgroundTasks, Depends, HTTPException, status
-from fastapi.responses import RedirectResponse, JSONResponse
+
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.ext.asyncio import AsyncSession
-from app.core.config import settings
-from app.db.database import init_db, get_db
-from app.services.cache_service import cache_service
-from app.services.url_service import url_service
-from app.api.v1 import auth, urls, admin
+
+from app import models
+from app.config import get_settings
+from app.database import SessionLocal, engine, wait_for_db
+from app.logging_config import logger
+from app.middleware.observability import ObservabilityMiddleware
+from app.routers import analytics, api_keys, auth, health, redirect, urls
+from app.routers import settings as settings_router
+from app.services.auth import get_password_hash
+
+
+def seed_admin_user() -> None:
+    settings = get_settings()
+    if not settings.ADMIN_SEED_ENABLED:
+        return
+    db = SessionLocal()
+    try:
+        admin_user = (
+            db.query(models.User)
+            .filter(models.User.username == settings.ADMIN_USERNAME)
+            .first()
+        )
+        if not admin_user:
+            admin = models.User(
+                username=settings.ADMIN_USERNAME,
+                email=settings.ADMIN_EMAIL,
+                hashed_password=get_password_hash(settings.ADMIN_PASSWORD),
+                role="admin",
+            )
+            db.add(admin)
+            db.flush()
+            db.add(models.UserSettings(user_id=admin.id))
+            db.commit()
+            logger.info(
+                "Seeded default admin account",
+                extra={"extra_fields": {"username": settings.ADMIN_USERNAME}},
+            )
+    except Exception as exc:
+        db.rollback()
+        logger.warning(
+            "Admin seed skipped or failed",
+            extra={"extra_fields": {"error": str(exc)}},
+        )
+    finally:
+        db.close()
+
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup: connect Redis and initialize DB schema
-    await init_db()
-    await cache_service.connect()
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    wait_for_db()
+    if settings.APP_ENV != "production":
+        models.Base.metadata.create_all(bind=engine)
+    seed_admin_user()
+
+    worker_thread = None
+    worker_instance = None
+    if settings.EMBEDDED_WORKER:
+        from app.worker import AnalyticsWorker
+
+        worker_instance = AnalyticsWorker(consumer_name="embedded-worker")
+        worker_thread = threading.Thread(target=worker_instance.run_forever, daemon=True)
+        worker_thread.start()
+
     yield
-    # Shutdown
-    await cache_service.disconnect()
 
-app = FastAPI(
-    title=settings.PROJECT_NAME,
-    description="High-throughput distributed URL shortening engine with Redis caching, RBAC, and traffic analytics.",
-    version="1.0.0",
-    lifespan=lifespan
-)
+    if worker_instance is not None:
+        worker_instance.stop()
+    if worker_thread is not None:
+        worker_thread.join(timeout=3.0)
 
-# CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Mount API Routers
-app.include_router(auth.router, prefix=settings.API_V1_STR)
-app.include_router(urls.router, prefix=settings.API_V1_STR)
-app.include_router(admin.router, prefix=settings.API_V1_STR)
-
-@app.get("/health", tags=["Health"])
-async def health_check():
-    redis_healthy = await cache_service.is_healthy()
-    return {
-        "status": "healthy",
-        "service": settings.PROJECT_NAME,
-        "redis_cache": "connected" if redis_healthy else "fallback_in_memory"
-    }
-
-@app.api_route(
-    "/{short_code}",
-    methods=["GET", "HEAD"],
-    response_class=RedirectResponse,
-    status_code=status.HTTP_307_TEMPORARY_REDIRECT,
-    summary="Redirect Short Code to Destination URL",
-    tags=["Redirect Engine"]
-)
-async def redirect_short_url(
-    short_code: str,
-    request: Request,
-    background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Sub-millisecond redirect resolution:
-    - Resolves via Redis in-memory cache on hot path
-    - Dispatches non-blocking click tracking to background worker
-    - Returns HTTP 307 Temporary Redirect
-    """
-    if short_code.lower() in [r.lower() for r in settings.RESERVED_ALIASES]:
-        raise HTTPException(status_code=404, detail="Not Found")
-
-    target_url, status_code = await url_service.resolve_and_track(
-        db=db,
-        short_code=short_code,
-        request=request,
-        background_tasks=background_tasks
+def create_app() -> FastAPI:
+    settings = get_settings()
+    application = FastAPI(
+        title=settings.APP_NAME,
+        version=settings.APP_VERSION,
+        description="Production-grade Distributed URL Shortener with Base62 encoding, Redis cache-aside, PostgreSQL persistence, and async Redis Streams analytics.",
+        lifespan=lifespan,
     )
 
-    if not target_url:
-        if status_code == status.HTTP_410_GONE:
-            raise HTTPException(
-                status_code=status.HTTP_410_GONE,
-                detail="This link has expired or has been deactivated."
-            )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Short URL not found."
-        )
+    application.add_middleware(ObservabilityMiddleware)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-ID"],
+    )
 
-    return RedirectResponse(url=target_url, status_code=status_code)
+    # Register API and health routes BEFORE the catch-all /{short_code} redirect route
+    application.include_router(health.router)
+    application.include_router(auth.router)
+    application.include_router(settings_router.router)
+    application.include_router(api_keys.router)
+    application.include_router(urls.router)
+    application.include_router(analytics.router)
+    application.include_router(redirect.router)
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    return application
+
+
+app = create_app()
